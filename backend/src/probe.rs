@@ -1,11 +1,18 @@
 //! 手动视频权限探测：经账号在 CPRS 绑定的代理发起受限 MCP `initialize` + `tools/list`，
 //! 检测账号是否拥有 `video_understanding.get_metadata` 与 `video_understanding.video_view`
+//!
+//! 传输策略严格对齐 CPRS 内置 `video.rs`：
+//! - 响应为 `text/event-stream` 时按块流式解析 SSE，收到目标 `id` 的 JSON-RPC 回复后立刻关闭流，不等待 EOF；
+//! - `notifications/initialized` 与 `DELETE` 检查状态后直接关流，不收集正文；
+//! - 上限放宽至 16 MiB，兼容包含大量连接器 schema 的 `tools/list` 响应；
+//! - 显式声明 `Accept-Encoding: identity`，避免底层原始 `hyper` 流收到未解压压缩字节。
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use gateway_plugin_sdk::{
+    ErrorCode, PluginFault,
     call::host::{AccountHttpRequest, AuthRuntimeAccount, HttpRequest},
-    client::HostClient,
+    client::{HostClient, HostHttpResponse},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +27,10 @@ const CLIENT_NAME: &str = "codex-mcp-client";
 const DEFAULT_CODEX_VERSION: &str = "0.179.0";
 const DEFAULT_ORIGINATOR: &str = "codex_cli_rs";
 const PREFERRED_MCP_VERSION: &str = "2025-06-18";
-const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+/// 单次 MCP 响应读取预算（16 MiB，低于 CPRS `gateway-host` 的 32 MiB 硬上限，足以容纳大体积 `tools/list`）
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_PAGES: usize = 8;
+const SINGLE_ACCOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,9 +75,21 @@ pub async fn load_probe_record(host_client: &HostClient, account_id: &str) -> Op
     serde_json::from_value(record.value).ok()
 }
 
-/// 对单个账号执行视频 MCP 工具探测并落库结果（仅在管理员手动点击时调用）
+/// 对单个账号执行视频 MCP 工具探测并落库结果
 pub async fn probe_and_save(host_client: &HostClient, account_id: &str) -> ProbeRecord {
-    let record = execute_probe(host_client, account_id).await;
+    let record = match tokio::time::timeout(
+        SINGLE_ACCOUNT_PROBE_TIMEOUT,
+        execute_probe(host_client, account_id),
+    )
+    .await
+    {
+        Ok(record) => record,
+        Err(_) => ProbeRecord::new(
+            ProbeStatus::Error,
+            Vec::new(),
+            "探测超过 35 秒超时，请检查该账号绑定的代理延迟或连通性",
+        ),
+    };
     if let Ok(value) = serde_json::to_value(&record) {
         let _ = host::state_upsert(host_client, PROBES_NAMESPACE, account_id, value).await;
     }
@@ -164,6 +185,7 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
             "Accept".to_owned(),
             b"application/json, text/event-stream".to_vec(),
         ),
+        ("Accept-Encoding".to_owned(), b"identity".to_vec()),
         ("Content-Type".to_owned(), b"application/json".to_vec()),
         ("User-Agent".to_owned(), user_agent.into_bytes()),
         ("Originator".to_owned(), originator.into_bytes()),
@@ -173,7 +195,7 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
         base_headers.push(("Chatgpt-Account-Id".to_owned(), workspace.into_bytes()));
     }
 
-    // 1. initialize
+    // 1. initialize（流式解析，收到 id=0 回复即刻关流）
     let init_payload = serde_json::to_vec(&json!({
         "jsonrpc": "2.0",
         "id": 0,
@@ -192,13 +214,14 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
     }))
     .unwrap_or_default();
 
-    let init_resp = match send_mcp_http(
+    let mut init_resp = match open_mcp_http(
         host_client,
         account_id,
         credential.credential_revision,
         "POST",
         base_headers.clone(),
         init_payload,
+        "initialize",
     )
     .await
     {
@@ -206,21 +229,47 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
         Err(msg) => return ProbeRecord::new(ProbeStatus::Error, Vec::new(), msg),
     };
 
-    if let Some(early) = classify_non_success_status(init_resp.status) {
+    if let Some(early) = classify_non_success_response(&init_resp) {
+        let _ = init_resp.body.close().await;
         return early;
     }
 
     let session_id = find_header(&init_resp.headers, "mcp-session-id")
         .filter(|val| !val.is_empty() && is_header_safe(val));
 
-    let negotiated_version = extract_rpc_reply(&init_resp.body, 0)
-        .and_then(|reply| parse_initialize_version(&reply))
-        .unwrap_or_else(|| PREFERRED_MCP_VERSION.to_owned());
-
     let mut session_headers = base_headers;
     if let Some(ref sid) = session_id {
         session_headers.push(("mcp-session-id".to_owned(), sid.as_bytes().to_vec()));
     }
+
+    let init_reply = match read_mcp_rpc_reply(
+        host_client,
+        account_id,
+        credential.credential_revision,
+        &session_headers,
+        init_resp,
+        0,
+        "initialize",
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(msg) => {
+            if session_id.is_some() {
+                close_mcp_session(
+                    host_client,
+                    account_id,
+                    credential.credential_revision,
+                    session_headers,
+                )
+                .await;
+            }
+            return ProbeRecord::new(ProbeStatus::Error, Vec::new(), msg);
+        }
+    };
+
+    let negotiated_version =
+        parse_initialize_version(&init_reply).unwrap_or_else(|| PREFERRED_MCP_VERSION.to_owned());
     if is_header_safe(&negotiated_version) {
         session_headers.push((
             "mcp-protocol-version".to_owned(),
@@ -228,7 +277,7 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
         ));
     }
 
-    // 2. notifications/initialized + tools/list，结束后如果拿到过 session_id 则做 DELETE 清理
+    // 2. notifications/initialized + tools/list，结束后如拿到 session_id 则做 DELETE 清理
     let outcome = list_video_tools_in_session(
         host_client,
         account_id,
@@ -238,18 +287,40 @@ async fn execute_probe(host_client: &HostClient, account_id: &str) -> ProbeRecor
     .await;
 
     if session_id.is_some() {
-        let _ = send_mcp_http(
+        close_mcp_session(
             host_client,
             account_id,
             credential.credential_revision,
-            "DELETE",
             session_headers,
-            Vec::new(),
         )
         .await;
     }
 
     outcome
+}
+
+async fn close_mcp_session(
+    host_client: &HostClient,
+    account_id: &str,
+    revision: u64,
+    headers: Vec<(String, Vec<u8>)>,
+) {
+    if let Ok(Ok(mut resp)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_mcp_http(
+            host_client,
+            account_id,
+            revision,
+            "DELETE",
+            headers,
+            Vec::new(),
+            "delete",
+        ),
+    )
+    .await
+    {
+        let _ = resp.body.close().await;
+    }
 }
 
 async fn list_video_tools_in_session(
@@ -264,18 +335,22 @@ async fn list_video_tools_in_session(
     }))
     .unwrap_or_default();
 
-    match send_mcp_http(
+    // notifications/initialized 为单向通知（通常返回 202），检查状态后直接关流，不等待正文 EOF
+    match open_mcp_http(
         host_client,
         account_id,
         revision,
         "POST",
         headers.to_vec(),
         initialized_body,
+        "notifications/initialized",
     )
     .await
     {
-        Ok(resp) => {
-            if let Some(early) = classify_non_success_status(resp.status) {
+        Ok(mut resp) => {
+            let early = classify_non_success_response(&resp);
+            let _ = resp.body.close().await;
+            if let Some(early) = early {
                 return early;
             }
         }
@@ -302,30 +377,40 @@ async fn list_video_tools_in_session(
             }),
         };
         let payload = serde_json::to_vec(&req_json).unwrap_or_default();
-        let resp = match send_mcp_http(
+        let mut resp = match open_mcp_http(
             host_client,
             account_id,
             revision,
             "POST",
             headers.to_vec(),
             payload,
+            "tools/list",
         )
         .await
         {
             Ok(resp) => resp,
             Err(msg) => return ProbeRecord::new(ProbeStatus::Error, Vec::new(), msg),
         };
-        if let Some(early) = classify_non_success_status(resp.status) {
+        if let Some(early) = classify_non_success_response(&resp) {
+            let _ = resp.body.close().await;
             return early;
         }
 
-        let Some(reply) = extract_rpc_reply(&resp.body, rpc_id) else {
-            return ProbeRecord::new(
-                ProbeStatus::Error,
-                Vec::new(),
-                "上游 tools/list 返回了无法解析的响应格式",
-            );
+        let reply = match read_mcp_rpc_reply(
+            host_client,
+            account_id,
+            revision,
+            headers,
+            resp,
+            rpc_id,
+            "tools/list",
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(msg) => return ProbeRecord::new(ProbeStatus::Error, Vec::new(), msg),
         };
+
         if reply.get("error").is_some() {
             return ProbeRecord::new(
                 ProbeStatus::Unsupported,
@@ -381,21 +466,16 @@ async fn list_video_tools_in_session(
     }
 }
 
-struct CollectedHttp {
-    status: u16,
-    headers: Vec<(String, Vec<u8>)>,
-    body: Vec<u8>,
-}
-
-async fn send_mcp_http(
+async fn open_mcp_http(
     host_client: &HostClient,
     account_id: &str,
     credential_revision: u64,
     method: &str,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
-) -> Result<CollectedHttp, String> {
-    let response = host_client
+    step: &str,
+) -> Result<HostHttpResponse, String> {
+    host_client
         .account_http(
             AccountHttpRequest {
                 account_id: account_id.to_owned(),
@@ -409,26 +489,152 @@ async fn send_mcp_http(
             body,
         )
         .await
-        .map_err(|fault| format!("代理或网络请求失败（{:?}）", fault.code))?;
+        .map_err(|fault| format_http_fault(step, "发送请求", &fault))
+}
 
-    let status = response.status;
-    let resp_headers = response.headers;
+/// 按响应类型读取 MCP JSON-RPC 回复：
+/// - `text/event-stream`：逐块增量解析 SSE 事件，命中 `expected_id` 后立刻关流返回，不等待 EOF；
+/// - 其他（如 `application/json`）：在 16 MiB 预算内读完后解析。
+async fn read_mcp_rpc_reply(
+    host_client: &HostClient,
+    account_id: &str,
+    credential_revision: u64,
+    session_headers: &[(String, Vec<u8>)],
+    mut response: HostHttpResponse,
+    expected_id: i64,
+    step: &str,
+) -> Result<Value, String> {
+    if is_event_stream_headers(&response.headers) {
+        let mut scanner = SseScanner::new(MAX_RESPONSE_BYTES);
+        loop {
+            match response.body.read().await {
+                Ok(Some(chunk)) => {
+                    let events = match scanner.push(&chunk) {
+                        Ok(events) => events,
+                        Err(()) => {
+                            let _ = response.body.close().await;
+                            return Err(format!("{step} SSE 响应超出 16 MiB 上限"));
+                        }
+                    };
+                    for data in events {
+                        if let Some(reply) = handle_sse_payload(
+                            host_client,
+                            account_id,
+                            credential_revision,
+                            session_headers,
+                            &data,
+                            expected_id,
+                        )
+                        .await
+                        {
+                            let _ = response.body.close().await;
+                            return Ok(reply);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    if let Some(data) = scanner.finish()
+                        && let Some(reply) = handle_sse_payload(
+                            host_client,
+                            account_id,
+                            credential_revision,
+                            session_headers,
+                            &data,
+                            expected_id,
+                        )
+                        .await
+                    {
+                        return Ok(reply);
+                    }
+                    return Err(format!("{step} SSE 流已结束但未收到目标回复"));
+                }
+                Err(fault) => {
+                    let _ = response.body.close().await;
+                    return Err(format_http_fault(step, "读取 SSE", &fault));
+                }
+            }
+        }
+    }
+
     let bytes = response
         .body
         .collect(MAX_RESPONSE_BYTES)
         .await
-        .map_err(|_| "读取上游响应超时或超出大小上限".to_owned())?;
-
-    Ok(CollectedHttp {
-        status,
-        headers: resp_headers,
-        body: bytes,
-    })
+        .map_err(|fault| format_http_fault(step, "读取响应", &fault))?;
+    extract_rpc_reply(&bytes, expected_id)
+        .ok_or_else(|| format!("{step} 返回了无法解析的响应格式（{} 字节）", bytes.len()))
 }
 
-fn classify_non_success_status(status: u16) -> Option<ProbeRecord> {
+async fn handle_sse_payload(
+    host_client: &HostClient,
+    account_id: &str,
+    credential_revision: u64,
+    session_headers: &[(String, Vec<u8>)],
+    data: &str,
+    expected_id: i64,
+) -> Option<Value> {
+    let doc: Value = serde_json::from_str(data).ok()?;
+    if matches_rpc_id(&doc, expected_id) {
+        return Some(doc);
+    }
+    if doc.get("method").and_then(Value::as_str) == Some("elicitation/create")
+        && let Some(remote_id) = doc.get("id")
+        && (remote_id.is_string() || remote_id.is_i64() || remote_id.is_u64())
+    {
+        let cancel_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": remote_id,
+            "result": { "action": "cancel" }
+        }))
+        .unwrap_or_default();
+        if let Ok(mut resp) = open_mcp_http(
+            host_client,
+            account_id,
+            credential_revision,
+            "POST",
+            session_headers.to_vec(),
+            cancel_body,
+            "cancel_elicitation",
+        )
+        .await
+        {
+            let _ = resp.body.close().await;
+        }
+    }
+    None
+}
+
+fn format_http_fault(step: &str, action: &str, fault: &PluginFault) -> String {
+    let reason = match fault.code {
+        ErrorCode::Timeout => "超时",
+        ErrorCode::Capacity => "超出大小或并发上限",
+        ErrorCode::PermissionDenied => "被安全策略拦截",
+        ErrorCode::Upstream => "上游/代理连接中断",
+        ErrorCode::InvalidInput => "请求或帧格式无效",
+        _ => "调用失败",
+    };
+    let detail = fault.message.trim();
+    if detail.is_empty() {
+        format!("{step} {action}{reason}")
+    } else {
+        format!("{step} {action}{reason}（{detail}）")
+    }
+}
+
+fn classify_non_success_response(resp: &HostHttpResponse) -> Option<ProbeRecord> {
+    let status = resp.status;
     if (200..300).contains(&status) {
         return None;
+    }
+    if status == 403
+        && find_header(&resp.headers, "cf-mitigated")
+            .is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
+    {
+        return Some(ProbeRecord::new(
+            ProbeStatus::Error,
+            Vec::new(),
+            "代理出口触发 Cloudflare 403 质询，请检查该账号绑定的代理 IP",
+        ));
     }
     Some(match status {
         401 => ProbeRecord::new(
@@ -495,8 +701,86 @@ fn find_header(headers: &[(String, Vec<u8>)], target: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
+fn is_event_stream_headers(headers: &[(String, Vec<u8>)]) -> bool {
+    find_header(headers, "content-type")
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+}
+
 fn is_header_safe(value: &str) -> bool {
     !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// 增量 SSE 帧解析器（O(N) 线性扫描，支持分块跨边界拆分与 `\r\n`/`\n` 换行）
+struct SseScanner {
+    line_buf: Vec<u8>,
+    data_lines: Vec<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl SseScanner {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            line_buf: Vec::new(),
+            data_lines: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ()> {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.total_bytes > self.max_bytes {
+            return Err(());
+        }
+        let mut events = Vec::new();
+        let mut start = 0usize;
+        for (idx, &byte) in chunk.iter().enumerate() {
+            if byte == b'\n' {
+                self.line_buf.extend_from_slice(&chunk[start..idx]);
+                start = idx + 1;
+                if let Some(ev) = self.consume_line() {
+                    events.push(ev);
+                }
+            }
+        }
+        if start < chunk.len() {
+            self.line_buf.extend_from_slice(&chunk[start..]);
+        }
+        Ok(events)
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if !self.line_buf.is_empty() {
+            let _ = self.consume_line();
+        }
+        if self.data_lines.is_empty() {
+            None
+        } else {
+            Some(self.data_lines.join("\n"))
+        }
+    }
+
+    fn consume_line(&mut self) -> Option<String> {
+        if self.line_buf.last() == Some(&b'\r') {
+            self.line_buf.pop();
+        }
+        let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+        self.line_buf.clear();
+        if line.is_empty() {
+            if self.data_lines.is_empty() {
+                return None;
+            }
+            let joined = self.data_lines.join("\n");
+            self.data_lines.clear();
+            return Some(joined);
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            self.data_lines
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        }
+        None
+    }
 }
 
 /// 兼容 `application/json` 单文档与 `text/event-stream` SSE 多事件流，提取匹配 `expected_id` 的回复
@@ -508,24 +792,16 @@ pub fn extract_rpc_reply(raw: &[u8], expected_id: i64) -> Option<Value> {
         return Some(doc);
     }
 
-    let text = std::str::from_utf8(raw).ok()?;
-    let mut data_lines: Vec<&str> = Vec::new();
-    for line in text.lines().chain(std::iter::once("")) {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() {
-            if !data_lines.is_empty() {
-                let joined = data_lines.join("\n");
-                data_lines.clear();
-                if let Ok(doc) = serde_json::from_str::<Value>(&joined)
-                    && matches_rpc_id(&doc, expected_id)
-                {
-                    return Some(doc);
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+    let mut scanner = SseScanner::new(usize::MAX);
+    let mut events = scanner.push(raw).ok()?;
+    if let Some(tail) = scanner.finish() {
+        events.push(tail);
+    }
+    for payload in events {
+        if let Ok(doc) = serde_json::from_str::<Value>(&payload)
+            && matches_rpc_id(&doc, expected_id)
+        {
+            return Some(doc);
         }
     }
     None
@@ -565,7 +841,7 @@ pub fn parse_tools_page(reply: &Value) -> Option<(Vec<String>, Option<String>)> 
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_rpc_reply, parse_initialize_version, parse_tools_page};
+    use super::{SseScanner, extract_rpc_reply, parse_initialize_version, parse_tools_page};
 
     #[test]
     fn parses_json_and_sse_mcp_replies() {
@@ -595,5 +871,21 @@ mod tests {
             ]
         );
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn sse_scanner_handles_chunk_boundaries_and_large_payloads() {
+        let mut scanner = SseScanner::new(2 * 1024 * 1024);
+        let padding = "x".repeat(600_000);
+        let full = format!(
+            "event: message\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":1,\"pad\":\"{padding}\"}}\r\n\r\n"
+        );
+        let bytes = full.as_bytes();
+        let mut collected = Vec::new();
+        for chunk in bytes.chunks(16_384) {
+            collected.extend(scanner.push(chunk).expect("within 2MiB limit"));
+        }
+        assert_eq!(collected.len(), 1);
+        assert!(collected[0].contains("\"id\":1"));
     }
 }

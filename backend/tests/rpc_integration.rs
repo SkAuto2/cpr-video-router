@@ -39,9 +39,11 @@ struct FakeHost {
     accounts: Vec<AuthRuntimeAccount>,
     state: HashMap<(String, String), StateRecord>,
     quota_exhausted_ids: Vec<String>,
-    streams: HashMap<String, Option<Vec<u8>>>,
+    streams: HashMap<String, Vec<Vec<u8>>>,
+    keep_open_streams: std::collections::HashSet<String>,
     next_stream_id: u64,
     delete_cleanup_count: usize,
+    stream_close_count: usize,
 }
 
 impl FakeHost {
@@ -58,8 +60,10 @@ impl FakeHost {
             state: HashMap::new(),
             quota_exhausted_ids: Vec::new(),
             streams: HashMap::new(),
+            keep_open_streams: std::collections::HashSet::new(),
             next_stream_id: 1,
             delete_cleanup_count: 0,
+            stream_close_count: 0,
         }
     }
 
@@ -291,6 +295,7 @@ impl FakeHost {
                 let req: AccountHttpRequest =
                     serde_json::from_value(params).expect("account http req");
                 assert_eq!(req.request.url, "https://chatgpt.com/backend-api/ps/mcp");
+                let mut keep_open = false;
                 let (status, resp_headers, resp_body) = if req.request.method == "DELETE" {
                     self.delete_cleanup_count += 1;
                     (204, Vec::new(), Vec::new())
@@ -310,23 +315,27 @@ impl FakeHost {
                             }))
                             .unwrap(),
                         ),
-                        Some("notifications/initialized") => (202, Vec::new(), Vec::new()),
+                        Some("notifications/initialized") => {
+                            // 模拟 202 流不立即发 EOF，验证插件直接关流不挂起
+                            keep_open = true;
+                            (202, Vec::new(), Vec::new())
+                        }
                         Some("tools/list") => {
                             if req.account_id.starts_with("acct_video") {
-                                let sse = concat!(
-                                    "event: message\n",
-                                    "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[",
-                                    "{\"name\":\"video_understanding.get_metadata\"},",
-                                    "{\"name\":\"video_understanding.video_view\"}",
-                                    "]}}\n\n"
+                                // 模拟真实 >600 KiB 大包且保持 SSE 敞开（不发 EOF），
+                                // 验证 16 MiB 上限与 SSE 命中即刻关流提前返回
+                                keep_open = true;
+                                let big_schema = "s".repeat(620 * 1024);
+                                let sse = format!(
+                                    "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"tools\":[{{\"name\":\"video_understanding.get_metadata\",\"description\":\"{big_schema}\"}},{{\"name\":\"video_understanding.video_view\"}}]}}}}\n\n"
                                 );
                                 (
                                     200,
                                     vec![(
                                         "content-type".to_owned(),
-                                        b"text/event-stream".to_vec(),
+                                        b"text/event-stream; charset=utf-8".to_vec(),
                                     )],
-                                    sse.as_bytes().to_vec(),
+                                    sse.into_bytes(),
                                 )
                             } else {
                                 (
@@ -346,12 +355,14 @@ impl FakeHost {
                 };
                 let stream_id = format!("stream_{}", self.next_stream_id);
                 self.next_stream_id += 1;
-                let chunk = if resp_body.is_empty() {
-                    None
-                } else {
-                    Some(resp_body)
-                };
-                self.streams.insert(stream_id.clone(), chunk);
+                let chunks: Vec<Vec<u8>> = resp_body
+                    .chunks(64 * 1024)
+                    .map(|slice| slice.to_vec())
+                    .collect();
+                self.streams.insert(stream_id.clone(), chunks);
+                if keep_open {
+                    self.keep_open_streams.insert(stream_id.clone());
+                }
                 Frame {
                     message: Message::Result {
                         id,
@@ -369,7 +380,13 @@ impl FakeHost {
             }
             HTTP_STREAM_READ => {
                 let stream_id = params["stream"].as_str().unwrap().to_owned();
-                let next_chunk = self.streams.get_mut(&stream_id).and_then(Option::take);
+                let next_chunk = self.streams.get_mut(&stream_id).and_then(|chunks| {
+                    if chunks.is_empty() {
+                        None
+                    } else {
+                        Some(chunks.remove(0))
+                    }
+                });
                 match next_chunk {
                     Some(bytes) => Frame {
                         message: Message::Result {
@@ -379,6 +396,18 @@ impl FakeHost {
                         payload: bytes,
                     },
                     None => {
+                        if self.keep_open_streams.contains(&stream_id) {
+                            return Frame {
+                                message: Message::Error {
+                                    id,
+                                    error: PluginFault::new(
+                                        ErrorCode::Timeout,
+                                        "unexpected read waiting for EOF on keep-open SSE/202 stream",
+                                    ),
+                                },
+                                payload: Vec::new(),
+                            };
+                        }
                         self.streams.remove(&stream_id);
                         Frame {
                             message: Message::Result {
@@ -393,6 +422,8 @@ impl FakeHost {
             HTTP_STREAM_CLOSE => {
                 if let Some(stream_id) = params["stream"].as_str() {
                     self.streams.remove(stream_id);
+                    self.keep_open_streams.remove(stream_id);
+                    self.stream_close_count += 1;
                 }
                 Frame {
                     message: Message::Result {
@@ -664,6 +695,7 @@ async fn full_rpc_flow_for_probe_quota_alerts_logs_and_single_key_routing() {
     assert_eq!(probe_json["results"]["acct_1"]["status"], "unsupported");
     assert_eq!(probe_json["results"]["acct_video"]["status"], "supported");
     assert_eq!(host.delete_cleanup_count, 7);
+    assert!(host.stream_close_count >= 10);
 
     // 4. 模拟全部视频号额度触顶，验证 GET api/state 返回 error 级别预警
     host.quota_exhausted_ids.push("acct_video".to_owned());
