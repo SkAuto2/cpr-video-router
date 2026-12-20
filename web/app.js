@@ -733,8 +733,7 @@
     if (isSense) {
       var senseArgs = [
         '-y',
-        '--allow-git=all',
-        'github:SkAuto2/cpr-sense-mcp',
+        'cpr-sense-mcp@latest',
         '--root',
         videoRoot,
       ];
@@ -746,10 +745,7 @@
       }
 
       tomlLines.push(
-        '# 单 Key 音视频一体化接入：内置本地音频直读（audio_read）+ CPRS 原生视频理解（video_info / video_view）'
-      );
-      tomlLines.push(
-        '# 注：若已发布至 npm，可将 "--allow-git=all", "github:SkAuto2/cpr-sense-mcp" 换为 "cpr-sense-mcp@latest"'
+        '# 单 Key 音视频一体化接入：内置本地音频直读（audio_read）+ CPRS 原生视频理解（video_get_metadata / video_view）'
       );
       tomlLines.push('[mcp_servers.cpr_sense]');
       tomlLines.push('command = "npx"');
@@ -767,7 +763,7 @@
       var senseCheckParts = ['npx'].concat(senseArgs).concat(['--check']);
       checkCmd = senseCheckParts
         .map(function (part, idx) {
-          if (idx <= 3 && !/\s/.test(part)) return part;
+          if (idx <= 2 && !/\s/.test(part)) return part;
           if (part.startsWith('--')) return part;
           return shellQuote(part, isWin);
         })
@@ -802,7 +798,7 @@
         tomlLines.push('# 可选：纯本地音频直读（不配网关环境变量，仅使用 audio_read）');
         tomlLines.push('[mcp_servers.cpr_sense_audio]');
         tomlLines.push('command = "npx"');
-        tomlLines.push('args = ["-y", "--allow-git=all", "github:SkAuto2/cpr-sense-mcp"]');
+        tomlLines.push('args = ["-y", "cpr-sense-mcp@latest"]');
       }
 
       var pyCheckParts = ['uv'].concat(pyArgs).concat(['--check']);
