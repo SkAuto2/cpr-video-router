@@ -200,7 +200,7 @@
       <h2 id="binding-heading" class="card-title">CPRS 插件绑定检查清单</h2>
       <ul class="checklist">
         <li><strong>scheduler 绑定范围</strong>：Provider 选择 <code>openai</code>（或留空），<strong>模型（models）务必留空</strong>；因为 <code>/v1/openai/backend-api/ps/mcp</code> 的 <code>initialize</code> 与 <code>tools/list</code> 请求不带模型名，填了模型过滤会漏拦工具发现。</li>
-        <li><strong>observer 绑定范围（v0.3.0 推荐）</strong>：事件勾选 <code>request_completed</code>，Provider 选 <code>openai</code>（或留空），模型留空，故障策略保持 <code>observe</code>；绑定后可实时回填视频耗时并在视频号返回 401/403 或连续失败时自动熔断切换。</li>
+        <li><strong>observer 绑定范围（推荐）</strong>：事件勾选 <code>request_completed</code>，Provider 选 <code>openai</code>（或留空），模型留空，故障策略保持 <code>observe</code>；绑定后可实时回填视频耗时并在视频号返回 401/403 或连续失败时自动熔断切换。</li>
         <li><strong>新号后台自动探测（可选）</strong>：默认关闭；如需在导入新 OAuth 账号后自动探测视频权限并自动入池，可在插件「设置」中开启 <code>自动探测新导入的 OAuth 账号</code>。</li>
         <li><strong>客户端目录权限</strong>：默认方案 <code>cpr-sense-mcp</code> 原生可直接读取任意本机音视频、不弹窗（如想限定目录再填可选 <code>--root</code>）；若改用官方 <code>cpr-video-mcp.py</code> 脚本则必须提供专用 <code>--root</code> 目录。</li>
       </ul>

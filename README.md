@@ -1,4 +1,4 @@
-# cpr-video-router（CPRS 视频账号路由插件 v0.3.4）
+# cpr-video-router（CPRS 视频账号路由插件 v1.0.0）
 
 面向 **Codex Proxy RS (`>=3.67.0, <4.0.0`)** 的独立网关插件（`skauto.cpr-video-router`），与 [`SkAuto2/cpr-sense-mcp`](https://github.com/SkAuto2/cpr-sense-mcp) 配合即可实现 **1 把主 Key + 0 额外分组** 的完整本地音频直读与视频理解。
 
@@ -16,10 +16,10 @@
 
 ## 安装与绑定说明
 
-1. 在 CPRS 管理后台「插件」页上传 `skauto.cpr-video-router-0.3.4-x86_64-unknown-linux-gnu.tar.gz`，或关联 GitHub 仓库 `SkAuto2/cpr-video-router` 在线安装/更新（升级时在插件详情「版本」中切换到 `0.3.4`，已保存的 `routing` 白名单与 `probes` 探测记录无缝继承）。
+1. 在 CPRS 管理后台「插件」页上传 `skauto.cpr-video-router-1.0.0-x86_64-unknown-linux-gnu.tar.gz`，或关联 GitHub 仓库 `SkAuto2/cpr-video-router` 在线安装/更新（升级时在插件详情「版本」中切换到 `1.0.0`，已保存的 `routing` 白名单与 `probes` 探测记录无缝继承）。
 2. 检查能力绑定：
    - **`scheduler`**：Provider 选 `openai`（或留空），**模型（models）务必留空**（`ps/mcp` 的 `initialize` / `tools/list` 不带模型名）。
-   - **`observer`（v0.3.0 推荐）**：事件勾选 `request_completed`，Provider 选 `openai`（或留空），模型留空，故障策略保持 `observe`。
+   - **`observer`（推荐）**：事件勾选 `request_completed`，Provider 选 `openai`（或留空），模型留空，故障策略保持 `observe`。
 
 ## 本地测试与打包
 
