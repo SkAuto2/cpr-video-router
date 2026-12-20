@@ -27,12 +27,12 @@
 
   var OS_PRESETS = {
     unix: {
-      configPath: '/Users/you/.codex/config.toml',
+      configPath: '~/.codex/config.toml',
       scriptPath: '/Users/you/.codex/mcp/cpr-video-mcp.py',
       videoRoot: '/Users/you/Videos/cpr',
     },
     windows: {
-      configPath: 'C:/Users/you/.codex/config.toml',
+      configPath: '~/.codex/config.toml',
       scriptPath: 'C:/Users/you/.codex/mcp/cpr-video-mcp.py',
       videoRoot: 'C:/Users/you/Videos/cpr',
     },
@@ -717,7 +717,8 @@
     var authMode = el('cfg-auth-mode').value;
     var configPath = el('cfg-config-path').value.trim() || OS_PRESETS[state.os].configPath;
     var scriptPath = el('cfg-script-path').value.trim() || OS_PRESETS[state.os].scriptPath;
-    var videoRoot = el('cfg-video-root').value.trim() || OS_PRESETS[state.os].videoRoot;
+    var rawVideoRoot = el('cfg-video-root').value.trim();
+    var videoRoot = rawVideoRoot || OS_PRESETS[state.os].videoRoot;
     var model = el('cfg-model').value.trim();
     var includeMuxsense = el('cfg-include-muxsense').checked;
     var isWin = state.os === 'windows';
@@ -726,26 +727,30 @@
     el('cfg-config-path-field').hidden = authMode !== 'config';
     el('cfg-script-path-field').hidden = isSense;
     el('cfg-muxsense-field').hidden = isSense;
+    el('cfg-video-root-label').textContent = isSense
+      ? '可选：限定目录（--root，留空默认不限制目录）'
+      : '视频隔离目录（--root，官方脚本必填）';
+    el('cfg-video-root').placeholder = isSense
+      ? '留空表示原生允许读取任意本机音视频'
+      : OS_PRESETS[state.os].videoRoot;
 
     var tomlLines = [];
     var checkCmd = '';
 
     if (isSense) {
-      var senseArgs = [
-        '-y',
-        'cpr-sense-mcp@latest',
-        '--root',
-        videoRoot,
-      ];
+      var senseArgs = ['-y', 'cpr-sense-mcp@latest'];
       if (authMode === 'config') {
         senseArgs.push('--config', configPath);
+      }
+      if (rawVideoRoot) {
+        senseArgs.push('--root', rawVideoRoot);
       }
       if (model) {
         senseArgs.push('--model', model);
       }
 
       tomlLines.push(
-        '# 单 Key 音视频一体化接入：内置本地音频直读（audio_read）+ CPRS 原生视频理解（video_get_metadata / video_view）'
+        '# 单 Key 音视频一体化接入：默认原生直读任意本机音视频（audio_read / video_get_metadata / video_view），免目录限制、免弹窗'
       );
       tomlLines.push('[mcp_servers.cpr_sense]');
       tomlLines.push('command = "npx"');
@@ -950,7 +955,7 @@
     var preset = OS_PRESETS[os];
     el('cfg-config-path').value = preset.configPath;
     el('cfg-script-path').value = preset.scriptPath;
-    el('cfg-video-root').value = preset.videoRoot;
+    el('cfg-video-root').value = '';
     document.querySelectorAll('.seg-btn').forEach(function (btn) {
       btn.classList.toggle('active', btn.dataset.os === os);
     });
