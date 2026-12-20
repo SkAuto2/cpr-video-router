@@ -3,7 +3,7 @@
   "name": "cpr-video-router",
   "displayName": "视频账号路由",
   "publisher": "skauto",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "单 Key + 零分组将 OpenAI 视频直传与受限视频 MCP 请求精准路由到支持视频理解的 OAuth 账号；支持并发视频权限探测、observer 终态耗时与自动熔断、可选新号自动探测入池及 cpr-sense-mcp 单 Key 配置生成",
   "license": "MIT",
   "author": "SkAuto",

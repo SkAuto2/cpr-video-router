@@ -717,22 +717,16 @@
     var authMode = el('cfg-auth-mode').value;
     var configPath = el('cfg-config-path').value.trim() || OS_PRESETS[state.os].configPath;
     var scriptPath = el('cfg-script-path').value.trim() || OS_PRESETS[state.os].scriptPath;
-    var rawVideoRoot = el('cfg-video-root').value.trim();
-    var videoRoot = rawVideoRoot || OS_PRESETS[state.os].videoRoot;
+    var videoRoot = el('cfg-video-root').value.trim() || OS_PRESETS[state.os].videoRoot;
     var model = el('cfg-model').value.trim();
     var includeMuxsense = el('cfg-include-muxsense').checked;
     var isWin = state.os === 'windows';
     var isSense = clientKind === 'cpr-sense';
 
     el('cfg-config-path-field').hidden = authMode !== 'config';
+    el('cfg-video-root-field').hidden = isSense;
     el('cfg-script-path-field').hidden = isSense;
     el('cfg-muxsense-field').hidden = isSense;
-    el('cfg-video-root-label').textContent = isSense
-      ? '可选：限定目录（--root，留空默认不限制目录）'
-      : '视频隔离目录（--root，官方脚本必填）';
-    el('cfg-video-root').placeholder = isSense
-      ? '留空表示原生允许读取任意本机音视频'
-      : OS_PRESETS[state.os].videoRoot;
 
     var tomlLines = [];
     var checkCmd = '';
@@ -742,15 +736,12 @@
       if (authMode === 'config') {
         senseArgs.push('--config', configPath);
       }
-      if (rawVideoRoot) {
-        senseArgs.push('--root', rawVideoRoot);
-      }
       if (model) {
         senseArgs.push('--model', model);
       }
 
       tomlLines.push(
-        '# 单 Key 音视频一体化接入：默认原生直读任意本机音视频（audio_read / video_get_metadata / video_view），免目录限制、免弹窗'
+        '# 单 Key 音视频一体化接入：默认原生直读任意本机音视频（如需限定目录或弹窗确认，可在 args 追加 --root / --confirm）'
       );
       tomlLines.push('[mcp_servers.cpr_sense]');
       tomlLines.push('command = "npx"');
@@ -955,7 +946,7 @@
     var preset = OS_PRESETS[os];
     el('cfg-config-path').value = preset.configPath;
     el('cfg-script-path').value = preset.scriptPath;
-    el('cfg-video-root').value = '';
+    el('cfg-video-root').value = preset.videoRoot;
     document.querySelectorAll('.seg-btn').forEach(function (btn) {
       btn.classList.toggle('active', btn.dataset.os === os);
     });

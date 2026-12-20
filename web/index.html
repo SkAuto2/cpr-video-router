@@ -161,9 +161,9 @@
           <span class="field-label">Codex config.toml 绝对路径</span>
           <input id="cfg-config-path" class="input" type="text" />
         </label>
-        <label class="field">
-          <span class="field-label" id="cfg-video-root-label">可选：限定目录（--root，留空默认不限制目录）</span>
-          <input id="cfg-video-root" class="input" type="text" placeholder="留空表示原生允许读取任意本机音视频" />
+        <label class="field" id="cfg-video-root-field" hidden>
+          <span class="field-label">视频隔离目录（--root，官方脚本必填）</span>
+          <input id="cfg-video-root" class="input" type="text" />
         </label>
         <label class="field" id="cfg-script-path-field" hidden>
           <span class="field-label">cpr-video-mcp.py 绝对路径</span>
