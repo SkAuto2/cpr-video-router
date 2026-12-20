@@ -1,0 +1,38 @@
+[package]
+name = "cpr-video-router"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99.1"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cpr-video-router"
+path = "src/main.rs"
+
+[dependencies]
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "886aff35b546ec9e4a405ce9611882ebeb0b2c40", features = ["io"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", default-features = false, features = ["io-std", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", default-features = false, features = ["io-std", "macros", "rt", "sync", "time", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = 10 }
+redundant_clone = { level = "deny", priority = 9 }
+
+[profile.release]
+debug = false
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,160 @@
+{
+  "manifestVersion": 2,
+  "name": "cpr-video-router",
+  "displayName": "视频账号路由",
+  "publisher": "skauto",
+  "version": "0.3.0",
+  "description": "单 Key + 零分组将 OpenAI 视频直传与受限视频 MCP 请求精准路由到支持视频理解的 OAuth 账号；支持并发视频权限探测、observer 终态耗时与自动熔断、可选新号自动探测入池及 cpr-sense-mcp 单 Key 配置生成",
+  "license": "MIT",
+  "author": "SkAuto",
+  "engines": {
+    "codex-proxy-rs": ">=3.67.0, <4.0.0"
+  },
+  "main": "bin/cpr-video-router",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "scheduler": {
+      "version": 4
+    },
+    "observer": {
+      "version": 2
+    },
+    "management": {
+      "version": 2
+    },
+    "maintenance": {}
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "defaultVideoAccountIds": {
+        "type": "array",
+        "title": "默认支持视频的账号 ID 列表",
+        "description": "可选。管理页尚未保存白名单时生效；在管理页保存后以管理页勾选配置为准",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default": []
+      },
+      "emptyAllowlistBehavior": {
+        "type": "string",
+        "title": "未配置任何视频账号时的行为",
+        "description": "delegate：交给宿主默认调度；reject：拒绝视频请求以避免误打不支持视频的账号",
+        "enum": ["delegate", "reject"],
+        "default": "delegate"
+      },
+      "fallbackWhenNoVideoCandidate": {
+        "type": "string",
+        "title": "候选池不含任何视频账号时的行为",
+        "description": "filter：过滤拒绝以避免错发给非视频账号（推荐）；delegate：交给宿主默认调度",
+        "enum": ["filter", "delegate"],
+        "default": "filter"
+      },
+      "circuitBreakerMinutes": {
+        "type": "integer",
+        "title": "视频失败自动熔断冷却时长（分钟）",
+        "description": "当某视频账号在视频接口返回 401/403 无权限或连续 3 次上游失败时，临时冷却该账号的视频路由并切至其他视频号（不影响日常聊天；0 表示关闭）",
+        "minimum": 0,
+        "maximum": 1440,
+        "default": 20
+      },
+      "autoProbeNewAccounts": {
+        "type": "boolean",
+        "title": "自动探测新导入的 OAuth 账号",
+        "description": "开启后，后台仅对尚未探测过的启用态 OpenAI OAuth 账号自动执行一次轻量视频工具探测（不上传文件、不消耗模型额度）",
+        "default": false
+      },
+      "autoEnableProbedAccounts": {
+        "type": "boolean",
+        "title": "自动将探测支持视频的新账号加入路由白名单",
+        "description": "需配合“自动探测新导入的 OAuth 账号”使用；检测到新账号支持视频理解时自动勾选入池",
+        "default": false
+      }
+    },
+    "additionalProperties": false
+  },
+  "icon": "assets/icon.svg",
+  "resources": {
+    "assets/icon.svg": "image/svg+xml",
+    "web/index.html": "text/html",
+    "web/app.css": "text/css",
+    "web/app.js": "text/javascript"
+  },
+  "state": [
+    {
+      "namespace": "routing",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "videoAccountIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "emptyAllowlistBehavior": {
+            "type": "string",
+            "enum": ["delegate", "reject"]
+          },
+          "fallbackWhenNoVideoCandidate": {
+            "type": "string",
+            "enum": ["filter", "delegate"]
+          },
+          "updatedAtMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "videoAccountIds",
+          "emptyAllowlistBehavior",
+          "fallbackWhenNoVideoCandidate"
+        ],
+        "additionalProperties": false
+      },
+      "maximumRecords": 8,
+      "maximumBytes": 65536,
+      "maximumValueBytes": 16384,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "probes",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["supported", "unsupported", "error"]
+          },
+          "checkedAtMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        "required": ["status", "checkedAtMs"],
+        "additionalProperties": false
+      },
+      "maximumRecords": 512,
+      "maximumBytes": 524288,
+      "maximumValueBytes": 4096,
+      "migratesFrom": []
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>视频账号路由</title>
+  <link rel="stylesheet" href="./app.css" />
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <main class="page">
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <div id="error-banner" class="banner banner-error" role="alert" hidden></div>
+    <div id="health-alerts" class="alert-stack" hidden></div>
+    <div id="stale-banner" class="banner banner-warn" hidden></div>
+
+    <section class="summary-grid" aria-label="运行概览">
+      <article class="metric-card">
+        <div class="metric-label">已启用视频账号</div>
+        <div class="metric-value"><span id="stat-selected">0</span><span class="metric-sub" id="stat-oauth-total"> / 0 OAuth</span></div>
+        <div class="metric-hint" id="stat-policy-source">等待加载策略</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">视频请求已路由</div>
+        <div class="metric-value" id="stat-video-routed">0</div>
+        <div class="metric-hint">Pinned <strong id="stat-pinned">0</strong> · Follow 覆盖 <strong id="stat-follow-override">0</strong> · 熔断切换 <strong id="stat-failover">0</strong></div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">普通对话直通放行</div>
+        <div class="metric-value" id="stat-non-video">0</div>
+        <div class="metric-hint">完全保持原生多号负载均衡</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">被过滤 / 拒绝</div>
+        <div class="metric-value" id="stat-filtered">0</div>
+        <div class="metric-hint">空配置放行 <strong id="stat-empty-delegate">0</strong> · 熔断冷却中 <strong id="stat-cooldowns">0</strong></div>
+      </article>
+    </section>
+
+    <section class="card" aria-labelledby="accounts-heading">
+      <header class="card-header">
+        <div>
+          <h2 id="accounts-heading" class="card-title">支持视频理解的 OpenAI OAuth 账号</h2>
+          <p class="card-subtitle">仅对 <code>/v1/openai/backend-api/files</code>、<code>/files/*/uploaded</code> 与 <code>/ps/mcp</code> 生效，日常 <code>/v1/responses</code> 继续走全部账号轮询。支持并发视频工具探测（不传文件、不耗额度）与视频故障自动熔断切换。</p>
+        </div>
+        <div class="toolbar">
+          <input id="account-search" class="input search-input" type="search" placeholder="筛选名称、邮箱或账号 ID" autocomplete="off" />
+          <button id="btn-clear-cooldowns" class="btn btn-secondary" type="button" hidden>解除全部熔断</button>
+          <button id="btn-probe-all" class="btn btn-secondary" type="button">并发探测全部 OAuth</button>
+          <button id="btn-select-supported" class="btn btn-secondary" type="button">勾选已测支持</button>
+          <button id="btn-refresh" class="btn btn-secondary" type="button">刷新</button>
+        </div>
+      </header>
+
+      <div id="account-list-loading" class="empty-state">正在读取 CPRS OpenAI 账号列表…</div>
+      <div id="account-list-empty" class="empty-state" hidden>当前 CPRS 中还没有 OpenAI 账号。</div>
+      <div id="account-table-wrap" class="table-wrap" hidden>
+        <table class="account-table">
+          <thead>
+            <tr>
+              <th class="col-check">视频</th>
+              <th>账号名称 / 邮箱</th>
+              <th>认证与套餐</th>
+              <th>状态、额度与视频熔断</th>
+              <th>视频权限探测</th>
+              <th>账号 ID</th>
+            </tr>
+          </thead>
+          <tbody id="account-tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="policy-row">
+        <label class="field">
+          <span class="field-label">未勾选任何视频账号时</span>
+          <select id="select-empty-behavior" class="select">
+            <option value="delegate">交给宿主默认调度（delegate）</option>
+            <option value="reject">拒绝视频请求（reject）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">当前 Key 候选池不含视频账号时</span>
+          <select id="select-fallback-behavior" class="select">
+            <option value="filter">过滤拒绝，避免错发给非视频账号（filter，推荐）</option>
+            <option value="delegate">交给宿主默认调度（delegate）</option>
+          </select>
+        </label>
+      </div>
+
+      <footer class="card-footer">
+        <div class="footer-meta">
+          <span id="dirty-indicator" class="badge badge-warn" hidden>有未保存更改</span>
+          <span id="policy-updated-at" class="muted"></span>
+          <span id="automation-summary" class="muted"></span>
+        </div>
+        <div class="footer-actions">
+          <button id="btn-clear-selection" class="btn btn-ghost" type="button">清空勾选</button>
+          <button id="btn-save-policy" class="btn btn-primary" type="button">保存视频路由策略</button>
+        </div>
+      </footer>
+    </section>
+
+    <section class="card" aria-labelledby="decisions-heading">
+      <header class="card-header">
+        <div>
+          <h2 id="decisions-heading" class="card-title">最近视频路由决策记录</h2>
+          <p class="card-subtitle">仅保存在当前插件进程内存中（最多最近 40 条脱敏元数据）；绑定 <code>observer (request_completed)</code> 后自动回填最终成败、HTTP 状态码与耗时。</p>
+        </div>
+        <div class="toolbar">
+          <button id="btn-refresh-logs" class="btn btn-secondary btn-sm" type="button">刷新记录</button>
+          <button id="btn-reset-stats" class="btn btn-ghost btn-sm" type="button">清空记录与统计</button>
+        </div>
+      </header>
+
+      <div id="decisions-empty" class="empty-state">暂无视频请求进入调度器（可运行下方 <code>--check</code> 自检命令后点“刷新记录”查看命中结果）。</div>
+      <div id="decisions-table-wrap" class="table-wrap" hidden>
+        <table class="account-table log-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>端点</th>
+              <th>模型</th>
+              <th>调度裁决</th>
+              <th>最终结果与耗时</th>
+              <th>候选池与目标视频账号</th>
+            </tr>
+          </thead>
+          <tbody id="decisions-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="codex-heading">
+      <header class="card-header">
+        <div>
+          <h2 id="codex-heading" class="card-title">Codex CLI 单 Key 音视频配置生成</h2>
+          <p class="card-subtitle">配合本插件后，客户端全程只需 1 把主 Key，无需在 CPRS 额外建分组或第二把 Key。</p>
+        </div>
+        <div class="segmented" role="group" aria-label="目标系统">
+          <button type="button" class="seg-btn active" data-os="unix">macOS / Linux</button>
+          <button type="button" class="seg-btn" data-os="windows">Windows</button>
+        </div>
+      </header>
+
+      <div class="config-grid">
+        <label class="field">
+          <span class="field-label">客户端 MCP 方案</span>
+          <select id="cfg-client-kind" class="select">
+            <option value="cpr-sense">cpr-sense-mcp 一体化（推荐：npx 免装 uv，含本地音频 + 单 Key 视频）</option>
+            <option value="cpr-video-py">cpr-video-mcp.py 官方脚本（uv 运行，可附加本地音频）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span class="field-label">鉴权模式</span>
+          <select id="cfg-auth-mode" class="select">
+            <option value="config">复用 config.toml 单 Key（推荐，--config）</option>
+            <option value="env">环境变量模式（CPR_BASE_URL / CPR_API_KEY / CPR_MODEL）</option>
+          </select>
+        </label>
+        <label class="field" id="cfg-config-path-field">
+          <span class="field-label">Codex config.toml 绝对路径</span>
+          <input id="cfg-config-path" class="input" type="text" />
+        </label>
+        <label class="field">
+          <span class="field-label">视频隔离目录（--root）</span>
+          <input id="cfg-video-root" class="input" type="text" />
+        </label>
+        <label class="field" id="cfg-script-path-field" hidden>
+          <span class="field-label">cpr-video-mcp.py 绝对路径</span>
+          <input id="cfg-script-path" class="input" type="text" />
+        </label>
+        <label class="field">
+          <span class="field-label">可选：固定上传声明模型（--model，留空则读顶层 model）</span>
+          <input id="cfg-model" class="input" type="text" placeholder="留空默认继承顶层 model" />
+        </label>
+        <label class="checkbox-field" id="cfg-muxsense-field" hidden>
+          <input id="cfg-include-muxsense" type="checkbox" />
+          <span>附加纯本地音频直读 MCP（补齐免网关 <code>audio_read</code>）</span>
+        </label>
+      </div>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span class="code-title">粘贴到 ~/.codex/config.toml</span>
+          <button id="btn-copy-toml" class="btn btn-secondary btn-sm" type="button">复制 TOML</button>
+        </div>
+        <pre class="code-pre"><code id="code-toml"></code></pre>
+      </div>
+
+      <div class="code-block">
+        <div class="code-header">
+          <span class="code-title">终端自检命令（不上传文件，不消耗额度）</span>
+          <button id="btn-copy-check" class="btn btn-secondary btn-sm" type="button">复制命令</button>
+        </div>
+        <pre class="code-pre"><code id="code-check"></code></pre>
+      </div>
+    </section>
+
+    <section class="card notice-card" aria-labelledby="binding-heading">
+      <h2 id="binding-heading" class="card-title">CPRS 插件绑定检查清单</h2>
+      <ul class="checklist">
+        <li><strong>scheduler 绑定范围</strong>：Provider 选择 <code>openai</code>（或留空），<strong>模型（models）务必留空</strong>；因为 <code>/v1/openai/backend-api/ps/mcp</code> 的 <code>initialize</code> 与 <code>tools/list</code> 请求不带模型名，填了模型过滤会漏拦工具发现。</li>
+        <li><strong>observer 绑定范围（v0.3.0 推荐）</strong>：事件勾选 <code>request_completed</code>，Provider 选 <code>openai</code>（或留空），模型留空，故障策略保持 <code>observe</code>；绑定后可实时回填视频耗时并在视频号返回 401/403 或连续失败时自动熔断切换。</li>
+        <li><strong>新号后台自动探测（可选）</strong>：默认关闭；如需在导入新 OAuth 账号后自动探测视频权限并自动入池，可在插件「设置」中开启 <code>自动探测新导入的 OAuth 账号</code>。</li>
+        <li><strong>视频隔离目录安全</strong>：客户端 <code>--root</code> 务必指向专用视频隔离目录（如 <code>~/Videos/cpr</code>），勿指向整个家目录。</li>
+      </ul>
+    </section>
+  </main>
+</body>
+</html>

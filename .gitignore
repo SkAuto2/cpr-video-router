@@ -1,0 +1,5 @@
+/backend/target/
+/dist/
+*.tar.gz
+*.sha256
+.DS_Store
